@@ -60,7 +60,7 @@ for i in $(seq 1 $MAX_WAIT); do
         docker exec router-frr vtysh -c "show bgp summary" 2>/dev/null || true
         echo ""
         echo "--- rustybgpd logs ---"
-        docker logs router-rusty 2>&1 | tail -20
+        { docker logs router-rusty 2>&1 || true; } | tail -20
         fail "BGP session establishment"
     fi
     sleep 1
@@ -94,7 +94,29 @@ else
     fail "FRR received 172.30.1.0/24 from rustybgpd via BGP"
 fi
 
-# Test 4: End-to-end ping from client1 to client4
+# Test 4: rustybgpd installed the learned IPv4 route with its IPv6 next hop
+# into the kernel FIB (RFC 8950, RTA_VIA) -- shown by iproute2 as
+# "172.30.4.0/24 via inet6 fd00:1::3 ... proto bgp".
+FIB_OK=0
+for i in $(seq 1 15); do
+    if docker exec router-rusty ip route show 172.30.4.0/24 protocol bgp 2>/dev/null \
+        | grep -q "via inet6 fd00:1::3"; then
+        FIB_OK=1
+        break
+    fi
+    sleep 1
+done
+if [ "$FIB_OK" -eq 1 ]; then
+    pass "rustybgpd installed 172.30.4.0/24 via inet6 fd00:1::3 into the FIB"
+else
+    fail "rustybgpd installed 172.30.4.0/24 via inet6 fd00:1::3 into the FIB"
+    echo ""
+    echo "--- Debug: router-rusty FIB ---"
+    docker exec router-rusty ip route 2>/dev/null || true
+    { docker logs router-rusty 2>&1 || true; } | tail -20
+fi
+
+# Test 5: End-to-end ping from client1 to client4
 sleep 2  # allow route installation to complete
 if docker exec client1 ping -c 3 -W 5 172.30.4.10 >/dev/null 2>&1; then
     pass "client1 can ping client4 (172.30.4.10)"

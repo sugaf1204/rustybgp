@@ -2506,8 +2506,12 @@ impl PeerCodec {
                 attr,
             }) => {
                 let addpath = self.families.get(family).is_some_and(|s| s.addpath_tx);
-                // RFC 8950: IPv4 uses MP_REACH_NLRI when extended nexthop is negotiated.
-                let ipv4_via_mp = self.extended_nexthop;
+                // RFC 8950: IPv4 uses MP_REACH_NLRI only when extended nexthop
+                // is negotiated AND the nexthop actually is IPv6; an IPv4
+                // nexthop keeps the classic NEXT_HOP encoding regardless of
+                // the capability.
+                let ipv4_via_mp = self.extended_nexthop
+                    && nexthop.as_ref().is_some_and(|nh| nh.addr().is_ipv6());
                 dst.put_u8(Message::UPDATE);
                 // No withdrawn routes in a Reach message.
                 dst.put_u16(0);
@@ -3237,12 +3241,29 @@ impl PeerCodec {
 
     /// Encode `msg` into `dst`, splitting into multiple wire UPDATE messages
     /// if entries exceed the per-message size limit.  Returns the number of
-    /// wire messages written (always >= 1).
+    /// wire messages written (>= 1, except 0 for a suppressed unencodable
+    /// route).
     pub fn encode_to<B: BufMut + AsMut<[u8]>>(
         &mut self,
         msg: &Message,
         dst: &mut B,
     ) -> Result<usize, Error> {
+        if let Message::Update(Update::Reach {
+            family, nexthop, ..
+        }) = msg
+        {
+            // An IPv4-unicast route with an IPv6 nexthop has no valid
+            // encoding unless the Extended Next Hop capability was
+            // negotiated (RFC 8950): a classic UPDATE would lack the
+            // mandatory NEXT_HOP attribute.  Suppress the advertisement
+            // rather than emit a malformed UPDATE.
+            if *family == Family::IPV4
+                && !self.extended_nexthop
+                && nexthop.as_ref().is_some_and(|nh| nh.addr().is_ipv6())
+            {
+                return Ok(0);
+            }
+        }
         let total = match msg {
             Message::Update(Update::Reach { entries, .. }) => entries.len(),
             Message::Update(Update::Unreach { entries, .. }) => entries.len(),
@@ -5463,6 +5484,54 @@ mod update_tests {
             }
             _ => panic!("expected Update"),
         }
+    }
+
+    #[test]
+    fn update_ipv4_extended_nexthop_v4_nexthop_stays_traditional() {
+        // RFC 8950 permits an IPv6 nexthop but does not forbid IPv4: a route
+        // whose nexthop is still IPv4 (e.g. iBGP nexthop-unchanged) must keep
+        // the classic NEXT_HOP encoding even when the capability is
+        // negotiated -- zero-padding the 4-byte address into a 16-byte
+        // MP_REACH nexthop would fabricate a bogus IPv6 address.
+        let prefix = ipv4_prefix("10.0.0.0", 8);
+        let nh: Ipv4Addr = "192.0.2.254".parse().unwrap();
+        let msg = Message::Update(Update::Reach {
+            family: Family::IPV4,
+            entries: vec![prefix.clone()],
+            nexthop: Some(Nexthop::V4(nh)),
+            attr: ipv6_attrs_no_nh(),
+        });
+        match round_trip(&msg, ipv4_extended_nexthop_codec()) {
+            ParsedMessage::Update(ParsedUpdate::Routes {
+                reach, mp_reach, ..
+            }) => {
+                assert!(mp_reach.is_none());
+                let s = reach.expect("classic reach must be present");
+                assert_eq!(s.family, Family::IPV4);
+                assert_eq!(s.entries, vec![prefix]);
+                assert_eq!(s.nexthop, Some(Nexthop::V4(nh)));
+            }
+            _ => panic!("expected Update"),
+        }
+    }
+
+    #[test]
+    fn update_ipv4_v6_nexthop_without_extended_nexthop_suppressed() {
+        // Without the Extended Next Hop capability an IPv4-unicast route
+        // with an IPv6 nexthop has no valid encoding: a classic UPDATE would
+        // lack the mandatory NEXT_HOP attribute and reset the session.  The
+        // advertisement must be suppressed entirely.
+        let msg = Message::Update(Update::Reach {
+            family: Family::IPV4,
+            entries: vec![ipv4_prefix("10.0.0.0", 8)],
+            nexthop: Some(Nexthop::V6("2001:db8::1".parse().unwrap())),
+            attr: ipv6_attrs_no_nh(),
+        });
+        let mut codec = ipv4_codec();
+        let mut buf = Vec::new();
+        let n = codec.encode_to(&msg, &mut buf).unwrap();
+        assert_eq!(n, 0, "unencodable route must not produce a wire message");
+        assert!(buf.is_empty());
     }
 
     #[test]

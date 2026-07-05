@@ -32,7 +32,9 @@ use rtnetlink::packet_core::NetlinkPayload;
 use rtnetlink::packet_route::address::{AddressAttribute, AddressMessage};
 use rtnetlink::packet_route::neighbour::{NeighbourAddress, NeighbourAttribute};
 use rtnetlink::packet_route::route::RouteMessage;
-use rtnetlink::packet_route::route::{RouteAddress, RouteAttribute, RouteFlags, RouteProtocol};
+use rtnetlink::packet_route::route::{
+    RouteAddress, RouteAttribute, RouteFlags, RouteProtocol, RouteVia,
+};
 use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
 use rtnetlink::{IpVersion, LinkVrf, MulticastGroup, RouteMessageBuilder, RouteNextHopBuilder};
 
@@ -70,6 +72,39 @@ pub fn route_type_to_protocol(s: &str) -> Option<Protocol> {
         "zebra" => Some(Protocol::Zebra),
         _ => None,
     }
+}
+
+/// Build the `RTM_NEWROUTE` message for a single-nexthop BGP route.
+///
+/// An IPv4 destination with an IPv6 nexthop encodes the gateway as `RTA_VIA`
+/// (RFC 8950 v4-via-v6, the netlink equivalent of
+/// `ip route add ... via inet6 ...`).  An IPv6 destination with an IPv4
+/// nexthop has no kernel representation and is rejected as `FamilyMismatch`.
+///
+/// Known limitation: a link-local IPv6 nexthop (fe80::/10) needs RTA_OIF to
+/// be scoped to an interface, which `KernelRouteChange` does not carry; the
+/// kernel rejects such installs and the failure is logged by the caller.
+fn build_install_message(
+    dst: IpAddr,
+    prefix_len: u8,
+    nexthop: IpAddr,
+    metric: u32,
+    table_id: Option<u32>,
+) -> Result<RouteMessage, Error> {
+    // The generic builder does the family dispatch: same-family gateways
+    // become RTA_GATEWAY, an IPv6 gateway on an IPv4 route becomes RTA_VIA,
+    // and an IPv4 gateway on an IPv6 route is an error.
+    let mut b = RouteMessageBuilder::<IpAddr>::new()
+        .destination_prefix(dst, prefix_len)
+        .map_err(|_| Error::FamilyMismatch)?
+        .gateway(nexthop)
+        .map_err(|_| Error::FamilyMismatch)?
+        .protocol(RouteProtocol::Bgp)
+        .priority(metric);
+    if let Some(tid) = table_id {
+        b = b.table_id(tid);
+    }
+    Ok(b.build())
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -209,7 +244,9 @@ impl Handle {
 
     /// Install a BGP route into the kernel FIB.
     ///
-    /// Both `dst` and `nexthop` must be the same address family.
+    /// An IPv4 destination accepts an IPv6 nexthop (RFC 8950 v4-via-v6,
+    /// installed with `RTA_VIA`); an IPv4 nexthop on an IPv6 destination
+    /// is `FamilyMismatch`.
     /// The route is tagged with `RTPROT_BGP` (186).
     /// Uses `NLM_F_CREATE | NLM_F_REPLACE` for atomic add-or-replace.
     async fn install(
@@ -220,15 +257,9 @@ impl Handle {
         metric: u32,
         table_id: Option<u32>,
     ) -> Result<(), Error> {
-        match (dst, nexthop) {
-            (IpAddr::V4(dst), IpAddr::V4(gw)) => {
-                self.install_v4(dst, prefix_len, gw, metric, table_id).await
-            }
-            (IpAddr::V6(dst), IpAddr::V6(gw)) => {
-                self.install_v6(dst, prefix_len, gw, metric, table_id).await
-            }
-            _ => Err(Error::FamilyMismatch),
-        }
+        let msg = build_install_message(dst, prefix_len, nexthop, metric, table_id)?;
+        self.inner.route().add(msg).replace().execute().await?;
+        Ok(())
     }
 
     /// Apply a `KernelRouteChange` to the kernel FIB.
@@ -259,7 +290,19 @@ impl Handle {
         if change.nexthops.is_empty() {
             return self.withdraw(dst, prefix_len, change.table_id).await;
         }
-        let addrs: Vec<IpAddr> = change.nexthops.iter().map(|nh| nh.addr()).collect();
+        // Locally-originated paths may carry an unspecified nexthop
+        // (0.0.0.0/::) as a "fill me in" sentinel; there is nothing the
+        // kernel could install for them.
+        let addrs: Vec<IpAddr> = change
+            .nexthops
+            .iter()
+            .map(|nh| nh.addr())
+            .filter(|a| !a.is_unspecified())
+            .collect();
+        if addrs.is_empty() {
+            log::debug!("skipping FIB install for {dst}/{prefix_len}: all nexthops unspecified");
+            return Ok(());
+        }
         let result = if addrs.len() == 1 {
             self.install(dst, prefix_len, addrs[0], change.metric, change.table_id)
                 .await
@@ -268,7 +311,12 @@ impl Handle {
                 .await
         };
         match result {
-            Err(Error::FamilyMismatch) => Ok(()),
+            Err(Error::FamilyMismatch) => {
+                log::debug!(
+                    "skipping FIB install for {dst}/{prefix_len}: no nexthop with a kernel-installable address family (nexthops: {addrs:?})"
+                );
+                Ok(())
+            }
             other => other,
         }
     }
@@ -430,56 +478,6 @@ impl Handle {
         }
     }
 
-    async fn install_v4(
-        &self,
-        dst: Ipv4Addr,
-        prefix_len: u8,
-        nexthop: Ipv4Addr,
-        metric: u32,
-        table_id: Option<u32>,
-    ) -> Result<(), Error> {
-        let mut builder = RouteMessageBuilder::<Ipv4Addr>::new()
-            .destination_prefix(dst, prefix_len)
-            .gateway(nexthop)
-            .protocol(RouteProtocol::Bgp)
-            .priority(metric);
-        if let Some(tid) = table_id {
-            builder = builder.table_id(tid);
-        }
-        self.inner
-            .route()
-            .add(builder.build())
-            .replace()
-            .execute()
-            .await?;
-        Ok(())
-    }
-
-    async fn install_v6(
-        &self,
-        dst: Ipv6Addr,
-        prefix_len: u8,
-        nexthop: Ipv6Addr,
-        metric: u32,
-        table_id: Option<u32>,
-    ) -> Result<(), Error> {
-        let mut builder = RouteMessageBuilder::<Ipv6Addr>::new()
-            .destination_prefix(dst, prefix_len)
-            .gateway(nexthop)
-            .protocol(RouteProtocol::Bgp)
-            .priority(metric);
-        if let Some(tid) = table_id {
-            builder = builder.table_id(tid);
-        }
-        self.inner
-            .route()
-            .add(builder.build())
-            .replace()
-            .execute()
-            .await?;
-        Ok(())
-    }
-
     fn parse_route(msg: &RouteMessage) -> Option<KernelRoute> {
         let prefix_len = msg.header.destination_prefix_length;
         let protocol = msg.header.protocol;
@@ -494,6 +492,15 @@ impl Handle {
                 }
                 RouteAttribute::Gateway(addr) => {
                     nexthop = route_address_to_ip(addr);
+                }
+                // Cross-family gateway (RFC 8950 v4-via-v6 routes).  Other
+                // RouteVia variants (e.g. MPLS) must not clobber a nexthop
+                // already parsed from RTA_GATEWAY.
+                RouteAttribute::Via(RouteVia::Inet(v4)) => {
+                    nexthop = Some(IpAddr::V4(*v4));
+                }
+                RouteAttribute::Via(RouteVia::Inet6(v6)) => {
+                    nexthop = Some(IpAddr::V6(*v6));
                 }
                 RouteAttribute::Priority(p) => {
                     metric = *p;
@@ -907,17 +914,66 @@ mod tests {
         assert_eq!(route.nexthop, Some(gw2));
     }
 
+    // (The v6-dst/v4-gw FamilyMismatch case is covered by the pure unit test
+    // install_message_v6_dst_v4_gw_family_mismatch: install() fails in
+    // build_install_message before any netlink I/O.)
+
     #[tokio::test]
     #[ignore = "requires network namespace"]
-    async fn test_family_mismatch() {
+    async fn test_apply_skips_unspecified_nexthop() {
+        // Locally-injected routes (e.g. `gobgp global rib add`) may carry an
+        // unspecified 0.0.0.0 nexthop as a "fill me in" sentinel; installing
+        // that into the FIB is meaningless and rejected by the kernel.
+        let handle = new_handle().await;
+        let net = packet::Nlri::V4(packet::bgp::Ipv4Net {
+            addr: "10.96.0.0".parse().unwrap(),
+            mask: 24,
+        });
+        let nh = packet::bgp::Nexthop::V4(Ipv4Addr::UNSPECIFIED);
+        let result = handle
+            .apply(&KernelRouteChange {
+                net,
+                nexthops: vec![nh],
+                metric: 0,
+                table_id: None,
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "unspecified nexthop must be skipped, not error: {result:?}"
+        );
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        assert!(
+            !routes
+                .iter()
+                .any(|r| r.dst == "10.96.0.0".parse::<IpAddr>().unwrap()),
+            "no route must be installed for an unspecified nexthop"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires network namespace"]
+    async fn test_install_v4_route_with_v6_nexthop() {
+        // RFC 8950: an IPv4 route with an IPv6 nexthop must install into the
+        // kernel FIB (RTA_VIA) and read back with its IPv6 nexthop intact.
         let handle = new_handle().await;
 
-        let dst: IpAddr = "10.0.0.0".parse().unwrap();
-        let gw: IpAddr = "::1".parse().unwrap();
-        assert!(matches!(
-            handle.install(dst, 24, gw, 100, None).await,
-            Err(Error::FamilyMismatch)
-        ));
+        ip(&["link", "add", "dummy8950", "type", "dummy"]);
+        ip(&["link", "set", "dummy8950", "up"]);
+        ip(&["-6", "addr", "add", "fd00:8950::1/64", "dev", "dummy8950", "nodad"]);
+
+        let dst: IpAddr = "10.95.0.0".parse().unwrap();
+        let gw: IpAddr = "fd00:8950::2".parse().unwrap();
+        handle.install(dst, 24, gw, 0, None).await.unwrap();
+
+        let routes = handle.dump_bgp_routes().await.unwrap();
+        let route = routes
+            .iter()
+            .find(|r| r.dst == dst && r.prefix_len == 24)
+            .expect("v4-via-v6 route must be installed");
+        assert_eq!(route.nexthop, Some(gw));
+
+        ip(&["link", "del", "dummy8950"]);
     }
 
     #[tokio::test]
@@ -1167,12 +1223,12 @@ mod tests {
     #[ignore = "requires network namespace"]
     async fn test_apply_family_mismatch_silenced() {
         let handle = new_handle().await;
-        let net = packet::Nlri::V4(packet::bgp::Ipv4Net {
-            addr: "10.9.0.0".parse().unwrap(),
-            mask: 24,
+        let net = packet::Nlri::V6(packet::bgp::Ipv6Net {
+            addr: "2001:db8:9::".parse().unwrap(),
+            mask: 48,
         });
-        // IPv6 nexthop for IPv4 prefix: FamilyMismatch is silenced in apply()
-        let nh = packet::bgp::Nexthop::V6("::1".parse().unwrap());
+        // IPv4 nexthop for IPv6 prefix: FamilyMismatch is silenced in apply()
+        let nh = packet::bgp::Nexthop::V4("127.0.0.1".parse().unwrap());
         let result = handle
             .apply(&KernelRouteChange {
                 net,
@@ -1787,5 +1843,77 @@ mod tests {
         assert!(is_link_local(fe80));
         let global: IpAddr = "2001:db8::1".parse().unwrap();
         assert!(!is_link_local(global));
+    }
+
+    // --- build_install_message unit tests ---
+
+    #[test]
+    fn install_message_v4_dst_v4_gw_uses_gateway() {
+        let msg = build_install_message(
+            "10.0.0.0".parse().unwrap(),
+            24,
+            "192.0.2.1".parse().unwrap(),
+            100,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg.header.address_family, AddressFamily::Inet);
+        assert!(msg.attributes.contains(&RouteAttribute::Gateway(
+            RouteAddress::Inet("192.0.2.1".parse().unwrap())
+        )));
+        assert!(msg.attributes.contains(&RouteAttribute::Priority(100)));
+    }
+
+    #[test]
+    fn install_message_v6_dst_v6_gw_uses_gateway() {
+        let msg = build_install_message(
+            "2001:db8::".parse().unwrap(),
+            64,
+            "fd00:1::3".parse().unwrap(),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg.header.address_family, AddressFamily::Inet6);
+        assert!(msg.attributes.contains(&RouteAttribute::Gateway(
+            RouteAddress::Inet6("fd00:1::3".parse().unwrap())
+        )));
+    }
+
+    #[test]
+    fn install_message_v4_dst_v6_gw_uses_rta_via() {
+        // RFC 8950: an IPv4 route with an IPv6 nexthop installs with RTA_VIA
+        // (`ip route add ... via inet6 ...`), not RTA_GATEWAY.
+        let msg = build_install_message(
+            "172.30.4.0".parse().unwrap(),
+            24,
+            "fd00:1::3".parse().unwrap(),
+            0,
+            None,
+        )
+        .unwrap();
+        assert_eq!(msg.header.address_family, AddressFamily::Inet);
+        assert!(msg.attributes.contains(&RouteAttribute::Via(
+            RouteVia::Inet6("fd00:1::3".parse().unwrap())
+        )));
+        assert!(
+            !msg.attributes
+                .iter()
+                .any(|a| matches!(a, RouteAttribute::Gateway(_)))
+        );
+    }
+
+    #[test]
+    fn install_message_v6_dst_v4_gw_family_mismatch() {
+        assert!(matches!(
+            build_install_message(
+                "2001:db8::".parse().unwrap(),
+                64,
+                "192.0.2.1".parse().unwrap(),
+                0,
+                None,
+            ),
+            Err(Error::FamilyMismatch)
+        ));
     }
 }

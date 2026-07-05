@@ -3,6 +3,17 @@ global:
     as: 65001
     router-id: "172.30.1.1"
 
+# Install best paths into the kernel FIB, including IPv4 routes with an
+# IPv6 next hop (RFC 8950, RTA_VIA).  Restrict redistribution to static
+# routes (none exist in the container): an empty list means "redistribute
+# every non-BGP kernel route", which would leak Docker-managed routes
+# (default route, connected subnets) into BGP.
+zebra:
+  config:
+    enabled: true
+    redistribute-route-type-list:
+      - static
+
 neighbors:
   - config:
       neighbor-address: "fd00:1::3"

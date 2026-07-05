@@ -7,7 +7,8 @@
 if [ -z "${RUST_TARGET:-}" ]; then
     case "$(uname -m)" in
         x86_64)  export RUST_TARGET=x86_64-unknown-linux-musl ;;
-        aarch64) export RUST_TARGET=aarch64-unknown-linux-musl ;;
+        # "arm64" is what uname reports on macOS (Docker Desktop) hosts.
+        aarch64 | arm64) export RUST_TARGET=aarch64-unknown-linux-musl ;;
         *) echo "helpers.sh: unsupported host arch: $(uname -m)" >&2; exit 1 ;;
     esac
 fi
